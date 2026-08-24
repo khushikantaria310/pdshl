@@ -12,7 +12,8 @@ ZOOM = 1.5
 
 
 class PdshlApp(App):
-    """Phase 3: '/' search, with matches highlighted directly on the page."""
+    """Phase 3: '/' search with match highlighting, plus Escape to reset
+    back to a plain page view regardless of which command was used last."""
 
     BINDINGS = [
         Binding("j", "next_page", "Next page"),
@@ -20,6 +21,7 @@ class PdshlApp(App):
         Binding("g", "start_goto", "Go to page"),
         Binding("slash", "start_search", "Search"),
         Binding("n", "search_next", "Next match"),
+        Binding("escape", "clear_highlight", "Back to plain page"),
         Binding("q", "quit", "Quit"),
     ]
 
@@ -119,6 +121,19 @@ class PdshlApp(App):
             return
         self.run_search(self.last_search, start_page=self.page_index + 1)
 
+    def action_clear_highlight(self) -> None:
+        """Escape, while just reading normally (not mid-command): reset
+        back to a plain page view, regardless of which command left
+        something behind — clears any active search highlight AND any
+        lingering status message (e.g. a leftover 'no match' text), even
+        if there's no highlight to clear. Works the same way no matter
+        which command (search, goto, etc.) was used before it."""
+        if self.mode != "normal":
+            return  # on_key already handles Escape while typing a command
+        self.highlight_page = None
+        self.highlight_rects = []
+        self.render_page()
+
     def run_search(self, term: str, start_page: int) -> None:
         """Scan every page's text, starting at start_page and wrapping
         around, for the first page containing term (case-insensitive)."""
@@ -128,10 +143,6 @@ class PdshlApp(App):
             page_text = self.doc[idx].get_text()
             if term_lower in page_text.lower():
                 self.page_index = idx
-                # search_for() returns the exact pixel-space rectangles of
-                # every match on this page, in the PDF's own coordinate
-                # system (before our zoom is applied) — used by render_page
-                # to draw the highlight box in the right spot.
                 self.highlight_page = idx
                 self.highlight_rects = self.doc[idx].search_for(term)
                 self.render_page()
@@ -144,7 +155,7 @@ class PdshlApp(App):
 
     def on_key(self, event) -> None:
         if self.mode not in ("goto", "search"):
-            return  # let normal BINDINGS (j/k/g//n/q) handle the key
+            return  # let normal BINDINGS (j/k/g//n/escape/q) handle the key
 
         key = event.key
         event.stop()
