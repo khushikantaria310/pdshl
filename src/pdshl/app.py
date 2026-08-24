@@ -1,25 +1,25 @@
 import sys
 
 import pymupdf as fitz
-from PIL import Image as PILImage
+from PIL import Image as PILImage, ImageDraw
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.widgets import Static
 from textual_image.widget import AutoImage
 
 
-class PdshlApp(App):
-    """Phase 2: static image display + j/k/g page navigation.
+ZOOM = 1.5
 
-    Goto-mode typing is shown in the status bar itself (not a separate
-    Input widget) to avoid layout changes that were interfering with the
-    kitty-protocol image overlay redrawing correctly.
-    """
+
+class PdshlApp(App):
+    """Phase 3: '/' search, with matches highlighted directly on the page."""
 
     BINDINGS = [
         Binding("j", "next_page", "Next page"),
         Binding("k", "prev_page", "Prev page"),
         Binding("g", "start_goto", "Go to page"),
+        Binding("slash", "start_search", "Search"),
+        Binding("n", "search_next", "Next match"),
         Binding("q", "quit", "Quit"),
     ]
 
@@ -37,8 +37,11 @@ class PdshlApp(App):
         self.doc = None
         self.page_index = 0
         self.num_pages = 0
-        self.mode = "normal"  # "normal" or "goto"
-        self.goto_buffer = ""
+        self.mode = "normal"  # "normal", "goto", or "search"
+        self.input_buffer = ""
+        self.last_search = ""
+        self.highlight_page = None  # which page index has active highlights
+        self.highlight_rects = []  # fitz.Rect list for that page, in PDF coords
 
     def compose(self) -> ComposeResult:
         yield AutoImage(id="page-image")
@@ -51,25 +54,37 @@ class PdshlApp(App):
 
     def render_page(self) -> None:
         page = self.doc[self.page_index]
-        matrix = fitz.Matrix(1.5, 1.5)
+        matrix = fitz.Matrix(ZOOM, ZOOM)
         pix = page.get_pixmap(matrix=matrix)
         img = PILImage.frombytes("RGB", [pix.width, pix.height], pix.samples)
+
+        # If the current page has an active search match, draw a highlight
+        # box directly onto this in-memory image (never onto the actual PDF
+        # page — that would permanently mark up the document).
+        if self.highlight_page == self.page_index and self.highlight_rects:
+            draw = ImageDraw.Draw(img, "RGBA")
+            for rect in self.highlight_rects:
+                box = (rect.x0 * ZOOM, rect.y0 * ZOOM, rect.x1 * ZOOM, rect.y1 * ZOOM)
+                draw.rectangle(
+                    box, fill=(255, 255, 0, 90), outline=(255, 165, 0, 255), width=2
+                )
 
         image_widget = self.query_one("#page-image", AutoImage)
         image_widget.image = img
 
         self.show_normal_status()
 
-    def show_normal_status(self) -> None:
+    def show_normal_status(self, message: str = "") -> None:
         status = self.query_one("#status", Static)
-        status.update(
+        base = (
             f"{self.pdf_path} — page {self.page_index + 1}/{self.num_pages}   "
-            f"(j/k page, g goto, q quit)"
+            f"(j/k page, g goto, / search, n next-match, q quit)"
         )
+        status.update(f"{message}   {base}" if message else base)
 
-    def show_goto_status(self) -> None:
+    def show_input_status(self, label: str) -> None:
         status = self.query_one("#status", Static)
-        status.update(f"Go to page: {self.goto_buffer}_")
+        status.update(f"{label}: {self.input_buffer}_")
 
     def action_next_page(self) -> None:
         if self.mode != "normal":
@@ -89,36 +104,93 @@ class PdshlApp(App):
         if self.mode != "normal":
             return
         self.mode = "goto"
-        self.goto_buffer = ""
-        self.show_goto_status()
+        self.input_buffer = ""
+        self.show_input_status("Go to page")
+
+    def action_start_search(self) -> None:
+        if self.mode != "normal":
+            return
+        self.mode = "search"
+        self.input_buffer = ""
+        self.show_input_status("Search")
+
+    def action_search_next(self) -> None:
+        if self.mode != "normal" or not self.last_search:
+            return
+        self.run_search(self.last_search, start_page=self.page_index + 1)
+
+    def run_search(self, term: str, start_page: int) -> None:
+        """Scan every page's text, starting at start_page and wrapping
+        around, for the first page containing term (case-insensitive)."""
+        term_lower = term.lower()
+        for offset in range(self.num_pages):
+            idx = (start_page + offset) % self.num_pages
+            page_text = self.doc[idx].get_text()
+            if term_lower in page_text.lower():
+                self.page_index = idx
+                # search_for() returns the exact pixel-space rectangles of
+                # every match on this page, in the PDF's own coordinate
+                # system (before our zoom is applied) — used by render_page
+                # to draw the highlight box in the right spot.
+                self.highlight_page = idx
+                self.highlight_rects = self.doc[idx].search_for(term)
+                self.render_page()
+                self.show_normal_status(f"found '{term}'")
+                return
+        self.highlight_page = None
+        self.highlight_rects = []
+        self.render_page()
+        self.show_normal_status(f"no match for '{term}'")
 
     def on_key(self, event) -> None:
-        if self.mode != "goto":
-            return  # let normal BINDINGS (j/k/g/q) handle the key as usual
+        if self.mode not in ("goto", "search"):
+            return  # let normal BINDINGS (j/k/g//n/q) handle the key
 
         key = event.key
-        event.stop()  # swallow this key so it never reaches j/k/g bindings
+        event.stop()
 
         if key == "enter":
-            value = self.goto_buffer
+            value = self.input_buffer
+            mode = self.mode
             self.mode = "normal"
-            if value.isdigit():
-                target = int(value) - 1
-                if 0 <= target < self.num_pages:
-                    self.page_index = target
-            self.render_page()
+
+            if mode == "goto":
+                if value.isdigit():
+                    target = int(value) - 1
+                    if 0 <= target < self.num_pages:
+                        self.page_index = target
+                self.render_page()
+
+            elif mode == "search":
+                if value:
+                    self.last_search = value
+                    self.run_search(value, start_page=self.page_index)
+                else:
+                    self.render_page()
 
         elif key == "escape":
             self.mode = "normal"
             self.render_page()
 
         elif key == "backspace":
-            self.goto_buffer = self.goto_buffer[:-1]
-            self.show_goto_status()
+            self.input_buffer = self.input_buffer[:-1]
+            label = "Go to page" if self.mode == "goto" else "Search"
+            self.show_input_status(label)
 
-        elif len(key) == 1 and key.isdigit():
-            self.goto_buffer += key
-            self.show_goto_status()
+        elif key == "space":
+            if self.mode == "goto":
+                return  # page numbers don't need spaces
+            self.input_buffer += " "
+            label = "Go to page" if self.mode == "goto" else "Search"
+            self.show_input_status(label)
+
+        elif len(key) == 1:
+            # goto mode only accepts digits; search accepts any character
+            if self.mode == "goto" and not key.isdigit():
+                return
+            self.input_buffer += key
+            label = "Go to page" if self.mode == "goto" else "Search"
+            self.show_input_status(label)
 
 
 def main():
