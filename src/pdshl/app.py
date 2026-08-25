@@ -1,6 +1,11 @@
+import os
 import sys
 import threading
 import queue
+import time
+
+from watchdog.observers import Observer
+from watchdog.events import FileSystemEventHandler
 
 import pymupdf as fitz
 from PIL import Image as PILImage, ImageDraw
@@ -13,9 +18,43 @@ from textual_image.widget import AutoImage
 ZOOM = 1.5
 
 
+class ReloadHandler(FileSystemEventHandler):
+    """Watches the PDF's parent directory (not the file itself — some
+    editors save by deleting and recreating a file, which would otherwise
+    make a direct file-watch lose track of it once the original file
+    disappears). Debounces rapid-fire events into a single reload, so a
+    burst of filesystem activity from one save doesn't trigger repeated
+    reloads."""
+
+    DEBOUNCE_SECONDS = 0.3
+
+    def __init__(self, app, filename):
+        self.app = app
+        self.filename = filename
+        self._timer = None
+
+    def on_any_event(self, event):
+        if event.is_directory:
+            return
+        if os.path.basename(event.src_path) != self.filename:
+            return  # some other file in the same directory changed, ignore
+
+        if self._timer is not None:
+            self._timer.cancel()
+        self._timer = threading.Timer(self.DEBOUNCE_SECONDS, self._trigger_reload)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _trigger_reload(self):
+        # This runs on the debounce timer's own thread, not the main app
+        # thread — call_from_thread hands the actual reload work back to
+        # Textual's event loop, where it's safe to touch UI widgets.
+        self.app.call_from_thread(self.app.reload_document)
+
+
 class PdshlApp(App):
-    """Phase 4: background-thread prerendering of neighboring pages, so
-    j/k page turns feel instant once the cache is warm."""
+    """Phase 6: watches the PDF file on disk and automatically reloads +
+    re-renders when it changes, on top of Phase 4's background prerendering."""
 
     BINDINGS = [
         Binding("j", "next_page", "Next page"),
@@ -44,8 +83,8 @@ class PdshlApp(App):
         self.mode = "normal"  # "normal", "goto", or "search"
         self.input_buffer = ""
         self.last_search = ""
-        self.highlight_page = None  # which page index has active highlights
-        self.highlight_rects = []  # fitz.Rect list for that page, in PDF coords
+        self.highlight_page = None
+        self.highlight_rects = []
 
         # --- Phase 4 concurrency state ---
         # Only one thread is ever allowed to call into the MuPDF document at
@@ -65,6 +104,18 @@ class PdshlApp(App):
         self.render_queue = queue.Queue()
         self.worker_thread = None
 
+        # --- Phase 6 hot-reload state ---
+        self.observer = None
+        self.last_reload_time = 0.0
+        # Minimum time between two actual reloads. If a single external
+        # write generates more than one filesystem event further apart
+        # than the debounce window can fully collapse, two near-
+        # simultaneous image transmissions to the terminal can collide
+        # and corrupt the kitty-protocol display (seen as a black page).
+        # This cooldown drops a reload that arrives too soon after the
+        # last one, so only a single clean re-render happens per change.
+        self.RELOAD_COOLDOWN = 1.0
+
     def compose(self) -> ComposeResult:
         yield AutoImage(id="page-image")
         yield Static(id="status")
@@ -78,7 +129,50 @@ class PdshlApp(App):
         )
         self.worker_thread.start()
 
+        self._start_watching()
+
         self.render_page()
+
+    def _start_watching(self) -> None:
+        watch_dir = os.path.dirname(os.path.abspath(self.pdf_path)) or "."
+        filename = os.path.basename(self.pdf_path)
+
+        handler = ReloadHandler(self, filename)
+        self.observer = Observer()
+        self.observer.schedule(handler, watch_dir, recursive=False)
+        self.observer.daemon = True
+        self.observer.start()
+
+    def reload_document(self) -> None:
+        """Called (via call_from_thread) when the watched PDF file changes
+        on disk. Reopens it, clears the now-possibly-stale render cache,
+        and re-renders whatever page the user is currently looking at."""
+        now = time.time()
+        if now - self.last_reload_time < self.RELOAD_COOLDOWN:
+            return  # too soon after the last reload, skip to avoid overlapping image transmissions
+        self.last_reload_time = now
+
+        with self.doc_lock:
+            try:
+                new_doc = fitz.open(self.pdf_path)
+            except Exception:
+                return  # file might be mid-write (editor still saving); ignore, try again next event
+            old_doc = self.doc
+            self.doc = new_doc
+            self.num_pages = new_doc.page_count
+            old_doc.close()
+
+        with self.cache_lock:
+            self.image_cache.clear()  # old cached pages may no longer match the new content
+
+        if self.page_index >= self.num_pages:
+            self.page_index = max(0, self.num_pages - 1)
+
+        self.highlight_page = None
+        self.highlight_rects = []
+
+        self.render_page()
+        self.show_normal_status("file changed on disk — reloaded")
 
     def _prerender_worker(self) -> None:
         """Runs forever on a background thread. Pulls page indices off
@@ -135,9 +229,6 @@ class PdshlApp(App):
     def render_page(self) -> None:
         img = self.get_rendered_page(self.page_index)
 
-        # If the current page has an active search match, draw a highlight
-        # box directly onto this in-memory image (never onto the actual PDF
-        # page — that would permanently mark up the document).
         if self.highlight_page == self.page_index and self.highlight_rects:
             draw = ImageDraw.Draw(img, "RGBA")
             for rect in self.highlight_rects:
@@ -198,21 +289,13 @@ class PdshlApp(App):
         self.run_search(self.last_search, start_page=self.page_index + 1)
 
     def action_clear_highlight(self) -> None:
-        """Escape, while just reading normally (not mid-command): reset
-        back to a plain page view, regardless of which command left
-        something behind — clears any active search highlight AND any
-        lingering status message (e.g. a leftover 'no match' text), even
-        if there's no highlight to clear. Works the same way no matter
-        which command (search, goto, etc.) was used before it."""
         if self.mode != "normal":
-            return  # on_key already handles Escape while typing a command
+            return
         self.highlight_page = None
         self.highlight_rects = []
         self.render_page()
 
     def run_search(self, term: str, start_page: int) -> None:
-        """Scan every page's text, starting at start_page and wrapping
-        around, for the first page containing term (case-insensitive)."""
         term_lower = term.lower()
         for offset in range(self.num_pages):
             idx = (start_page + offset) % self.num_pages
@@ -233,7 +316,7 @@ class PdshlApp(App):
 
     def on_key(self, event) -> None:
         if self.mode not in ("goto", "search"):
-            return  # let normal BINDINGS (j/k/g//n/escape/q) handle the key
+            return
 
         key = event.key
         event.stop()
@@ -268,13 +351,12 @@ class PdshlApp(App):
 
         elif key == "space":
             if self.mode == "goto":
-                return  # page numbers don't need spaces
+                return
             self.input_buffer += " "
             label = "Go to page" if self.mode == "goto" else "Search"
             self.show_input_status(label)
 
         elif len(key) == 1:
-            # goto mode only accepts digits; search accepts any character
             if self.mode == "goto" and not key.isdigit():
                 return
             self.input_buffer += key
