@@ -1,4 +1,6 @@
 import sys
+import threading
+import queue
 
 import pymupdf as fitz
 from PIL import Image as PILImage, ImageDraw
@@ -12,8 +14,8 @@ ZOOM = 1.5
 
 
 class PdshlApp(App):
-    """Phase 3: '/' search with match highlighting, plus Escape to reset
-    back to a plain page view regardless of which command was used last."""
+    """Phase 4: background-thread prerendering of neighboring pages, so
+    j/k page turns feel instant once the cache is warm."""
 
     BINDINGS = [
         Binding("j", "next_page", "Next page"),
@@ -45,6 +47,24 @@ class PdshlApp(App):
         self.highlight_page = None  # which page index has active highlights
         self.highlight_rects = []  # fitz.Rect list for that page, in PDF coords
 
+        # --- Phase 4 concurrency state ---
+        # Only one thread is ever allowed to call into the MuPDF document at
+        # once (its C internals aren't guaranteed safe for simultaneous
+        # calls from multiple threads) — this lock enforces that, whether
+        # the call comes from the main thread (a synchronous render) or the
+        # background worker (a prerender).
+        self.doc_lock = threading.Lock()
+
+        # Rendered-page cache: page index -> PIL Image (unmodified, no
+        # search highlight baked in — that's applied fresh each render).
+        self.image_cache = {}
+        self.cache_lock = threading.Lock()
+
+        # Background worker reads page indices from this queue and
+        # prerenders them into image_cache.
+        self.render_queue = queue.Queue()
+        self.worker_thread = None
+
     def compose(self) -> ComposeResult:
         yield AutoImage(id="page-image")
         yield Static(id="status")
@@ -52,13 +72,68 @@ class PdshlApp(App):
     def on_mount(self) -> None:
         self.doc = fitz.open(self.pdf_path)
         self.num_pages = self.doc.page_count
+
+        self.worker_thread = threading.Thread(
+            target=self._prerender_worker, daemon=True
+        )
+        self.worker_thread.start()
+
         self.render_page()
 
+    def _prerender_worker(self) -> None:
+        """Runs forever on a background thread. Pulls page indices off
+        render_queue and renders them into image_cache, so they're already
+        available by the time the user navigates there."""
+        while True:
+            idx = self.render_queue.get()
+            with self.cache_lock:
+                if idx in self.image_cache:
+                    continue  # someone already rendered this, skip
+            try:
+                with self.doc_lock:
+                    page = self.doc[idx]
+                    pix = page.get_pixmap(matrix=fitz.Matrix(ZOOM, ZOOM))
+                    img = PILImage.frombytes(
+                        "RGB", [pix.width, pix.height], pix.samples
+                    )
+                with self.cache_lock:
+                    self.image_cache[idx] = img
+            except Exception:
+                pass  # a failed prerender just means a normal-speed render
+                # will happen later when the user actually gets there
+
+    def get_rendered_page(self, idx: int) -> PILImage.Image:
+        """Return the plain rendered image for a page — from cache if a
+        background prerender already finished it, otherwise render it
+        synchronously right now (and cache the result)."""
+        with self.cache_lock:
+            cached = self.image_cache.get(idx)
+        if cached is not None:
+            return (
+                cached.copy()
+            )  # copy so highlight-drawing never mutates the cached version
+
+        with self.doc_lock:
+            page = self.doc[idx]
+            pix = page.get_pixmap(matrix=fitz.Matrix(ZOOM, ZOOM))
+            img = PILImage.frombytes("RGB", [pix.width, pix.height], pix.samples)
+
+        with self.cache_lock:
+            self.image_cache[idx] = img
+        return img.copy()
+
+    def queue_prerender_neighbors(self) -> None:
+        """Ask the background worker to prerender the pages just before and
+        after the current one, if they aren't already cached."""
+        for neighbor in (self.page_index + 1, self.page_index - 1):
+            if 0 <= neighbor < self.num_pages:
+                with self.cache_lock:
+                    already_cached = neighbor in self.image_cache
+                if not already_cached:
+                    self.render_queue.put(neighbor)
+
     def render_page(self) -> None:
-        page = self.doc[self.page_index]
-        matrix = fitz.Matrix(ZOOM, ZOOM)
-        pix = page.get_pixmap(matrix=matrix)
-        img = PILImage.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        img = self.get_rendered_page(self.page_index)
 
         # If the current page has an active search match, draw a highlight
         # box directly onto this in-memory image (never onto the actual PDF
@@ -75,6 +150,7 @@ class PdshlApp(App):
         image_widget.image = img
 
         self.show_normal_status()
+        self.queue_prerender_neighbors()
 
     def show_normal_status(self, message: str = "") -> None:
         status = self.query_one("#status", Static)
@@ -140,11 +216,13 @@ class PdshlApp(App):
         term_lower = term.lower()
         for offset in range(self.num_pages):
             idx = (start_page + offset) % self.num_pages
-            page_text = self.doc[idx].get_text()
+            with self.doc_lock:
+                page_text = self.doc[idx].get_text()
             if term_lower in page_text.lower():
                 self.page_index = idx
+                with self.doc_lock:
+                    self.highlight_rects = self.doc[idx].search_for(term)
                 self.highlight_page = idx
-                self.highlight_rects = self.doc[idx].search_for(term)
                 self.render_page()
                 self.show_normal_status(f"found '{term}'")
                 return
