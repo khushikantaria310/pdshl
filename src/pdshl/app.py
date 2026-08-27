@@ -8,14 +8,11 @@ from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 
 import pymupdf as fitz
-from PIL import Image as PILImage, ImageDraw
+from PIL import Image as PILImage, ImageDraw, ImageOps
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.widgets import Static
 from textual_image.widget import AutoImage
-
-
-ZOOM = 1.5
 
 
 class ReloadHandler(FileSystemEventHandler):
@@ -53,8 +50,8 @@ class ReloadHandler(FileSystemEventHandler):
 
 
 class PdshlApp(App):
-    """Phase 6: watches the PDF file on disk and automatically reloads +
-    re-renders when it changes, on top of Phase 4's background prerendering."""
+    """Phase 7: zoom (character-based, debounced), color inversion, and
+    pyproject.toml packaging on top of everything from Phases 1-6."""
 
     BINDINGS = [
         Binding("j", "next_page", "Next page"),
@@ -63,6 +60,7 @@ class PdshlApp(App):
         Binding("slash", "start_search", "Search"),
         Binding("n", "search_next", "Next match"),
         Binding("escape", "clear_highlight", "Back to plain page"),
+        Binding("i", "toggle_invert", "Invert colors"),
         Binding("q", "quit", "Quit"),
     ]
 
@@ -86,6 +84,11 @@ class PdshlApp(App):
         self.highlight_page = None
         self.highlight_rects = []
 
+        # --- Phase 7 polish state ---
+        self.zoom = 1.5
+        self.invert_colors = False
+        self._zoom_timer = None
+
         # --- Phase 4 concurrency state ---
         # Only one thread is ever allowed to call into the MuPDF document at
         # once (its C internals aren't guaranteed safe for simultaneous
@@ -95,7 +98,8 @@ class PdshlApp(App):
         self.doc_lock = threading.Lock()
 
         # Rendered-page cache: page index -> PIL Image (unmodified, no
-        # search highlight baked in — that's applied fresh each render).
+        # search highlight or color inversion baked in — those are applied
+        # fresh each render, never cached).
         self.image_cache = {}
         self.cache_lock = threading.Lock()
 
@@ -186,7 +190,7 @@ class PdshlApp(App):
             try:
                 with self.doc_lock:
                     page = self.doc[idx]
-                    pix = page.get_pixmap(matrix=fitz.Matrix(ZOOM, ZOOM))
+                    pix = page.get_pixmap(matrix=fitz.Matrix(self.zoom, self.zoom))
                     img = PILImage.frombytes(
                         "RGB", [pix.width, pix.height], pix.samples
                     )
@@ -209,7 +213,7 @@ class PdshlApp(App):
 
         with self.doc_lock:
             page = self.doc[idx]
-            pix = page.get_pixmap(matrix=fitz.Matrix(ZOOM, ZOOM))
+            pix = page.get_pixmap(matrix=fitz.Matrix(self.zoom, self.zoom))
             img = PILImage.frombytes("RGB", [pix.width, pix.height], pix.samples)
 
         with self.cache_lock:
@@ -229,10 +233,18 @@ class PdshlApp(App):
     def render_page(self) -> None:
         img = self.get_rendered_page(self.page_index)
 
+        if self.invert_colors:
+            img = ImageOps.invert(img)
+
         if self.highlight_page == self.page_index and self.highlight_rects:
             draw = ImageDraw.Draw(img, "RGBA")
             for rect in self.highlight_rects:
-                box = (rect.x0 * ZOOM, rect.y0 * ZOOM, rect.x1 * ZOOM, rect.y1 * ZOOM)
+                box = (
+                    rect.x0 * self.zoom,
+                    rect.y0 * self.zoom,
+                    rect.x1 * self.zoom,
+                    rect.y1 * self.zoom,
+                )
                 draw.rectangle(
                     box, fill=(255, 255, 0, 90), outline=(255, 165, 0, 255), width=2
                 )
@@ -245,9 +257,11 @@ class PdshlApp(App):
 
     def show_normal_status(self, message: str = "") -> None:
         status = self.query_one("#status", Static)
+        invert_flag = " [inverted]" if self.invert_colors else ""
         base = (
             f"{self.pdf_path} — page {self.page_index + 1}/{self.num_pages}   "
-            f"(j/k page, g goto, / search, n next-match, q quit)"
+            f"zoom {self.zoom:.2f}x{invert_flag}   "
+            f"(j/k page, g goto, / search, n next-match, +/- zoom, i invert, q quit)"
         )
         status.update(f"{message}   {base}" if message else base)
 
@@ -295,6 +309,46 @@ class PdshlApp(App):
         self.highlight_rects = []
         self.render_page()
 
+    def action_zoom_in(self) -> None:
+        if self.mode != "normal":
+            return
+        self.zoom = min(self.zoom + 0.25, 4.0)
+        self.show_normal_status()  # instant feedback: status bar's zoom number updates right away
+        self._schedule_zoom_rerender()
+
+    def action_zoom_out(self) -> None:
+        if self.mode != "normal":
+            return
+        self.zoom = max(self.zoom - 0.25, 0.5)
+        self.show_normal_status()
+        self._schedule_zoom_rerender()
+
+    def action_toggle_invert(self) -> None:
+        if self.mode != "normal":
+            return
+        self.invert_colors = not self.invert_colors
+        self.render_page()  # invert is applied at display time, not cached, so no cache clear needed
+
+    def _schedule_zoom_rerender(self) -> None:
+        """Debounces zoom key presses: mashing +/- several times quickly
+        used to trigger one full image re-render (and one kitty-protocol
+        transmission) per keystroke, which could collide and flicker —
+        the same underlying issue as the hot-reload flicker bug. This
+        waits until presses stop for a moment, then does exactly one
+        clean re-render at the final zoom level."""
+        if self._zoom_timer is not None:
+            self._zoom_timer.stop()
+        self._zoom_timer = self.set_timer(0.15, self._do_zoom_rerender)
+
+    def _do_zoom_rerender(self) -> None:
+        """Every cached page image was rendered at an OLD zoom level, so
+        it's now the wrong size/resolution — clear everything and let
+        pages re-render fresh (current page immediately, neighbors via the
+        background worker as usual)."""
+        with self.cache_lock:
+            self.image_cache.clear()
+        self.render_page()
+
     def run_search(self, term: str, start_page: int) -> None:
         term_lower = term.lower()
         for offset in range(self.num_pages):
@@ -315,6 +369,24 @@ class PdshlApp(App):
         self.show_normal_status(f"no match for '{term}'")
 
     def on_key(self, event) -> None:
+        # Zoom is handled here by checking the actual typed CHARACTER,
+        # rather than via BINDINGS with a guessed key name. Different
+        # terminals and keyboard protocols (kitty's enhanced protocol
+        # included) report punctuation keys like '+'/'-' under
+        # inconsistent internal names ("plus", "equal", "kp_add", etc.),
+        # so matching the literal character the user typed is far more
+        # reliable than guessing every possible name.
+        if self.mode == "normal":
+            char = getattr(event, "character", None)
+            if char in ("+", "="):
+                self.action_zoom_in()
+                event.stop()
+                return
+            if char == "-":
+                self.action_zoom_out()
+                event.stop()
+                return
+
         if self.mode not in ("goto", "search"):
             return
 
@@ -366,7 +438,7 @@ class PdshlApp(App):
 
 def main():
     if len(sys.argv) != 2:
-        print("Usage: python3 -m src.pdshl.app path/to/file.pdf")
+        print("Usage: pdshl path/to/file.pdf")
         sys.exit(1)
 
     app = PdshlApp(sys.argv[1])
