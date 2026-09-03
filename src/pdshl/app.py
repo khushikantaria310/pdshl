@@ -3,6 +3,7 @@ import sys
 import threading
 import queue
 import time
+import asyncio
 
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
@@ -50,8 +51,8 @@ class ReloadHandler(FileSystemEventHandler):
 
 
 class PdshlApp(App):
-    """Phase 7: zoom (character-based, debounced), color inversion, and
-    pyproject.toml packaging on top of everything from Phases 1-6."""
+    """Phase 8: page-slide animation + save-highlight-to-new-copy on top
+    of Phases 1-7."""
 
     BINDINGS = [
         Binding("j", "next_page", "Next page"),
@@ -61,6 +62,7 @@ class PdshlApp(App):
         Binding("n", "search_next", "Next match"),
         Binding("escape", "clear_highlight", "Back to plain page"),
         Binding("i", "toggle_invert", "Invert colors"),
+        Binding("h", "save_highlight", "Save highlight"),
         Binding("q", "quit", "Quit"),
     ]
 
@@ -88,6 +90,7 @@ class PdshlApp(App):
         self.zoom = 1.5
         self.invert_colors = False
         self._zoom_timer = None
+        self._animating = False
 
         # --- Phase 4 concurrency state ---
         # Only one thread is ever allowed to call into the MuPDF document at
@@ -98,8 +101,7 @@ class PdshlApp(App):
         self.doc_lock = threading.Lock()
 
         # Rendered-page cache: page index -> PIL Image (unmodified, no
-        # search highlight or color inversion baked in — those are applied
-        # fresh each render, never cached).
+        # search highlight baked in — that's applied fresh each render).
         self.image_cache = {}
         self.cache_lock = threading.Lock()
 
@@ -261,7 +263,7 @@ class PdshlApp(App):
         base = (
             f"{self.pdf_path} — page {self.page_index + 1}/{self.num_pages}   "
             f"zoom {self.zoom:.2f}x{invert_flag}   "
-            f"(j/k page, g goto, / search, n next-match, +/- zoom, i invert, q quit)"
+            f"(j/k page, g goto, / search, n next-match, +/- zoom, i invert, h save-highlight, q quit)"
         )
         status.update(f"{message}   {base}" if message else base)
 
@@ -269,19 +271,72 @@ class PdshlApp(App):
         status = self.query_one("#status", Static)
         status.update(f"{label}: {self.input_buffer}_")
 
-    def action_next_page(self) -> None:
-        if self.mode != "normal":
+    async def action_next_page(self) -> None:
+        if self.mode != "normal" or self._animating:
             return
         if self.page_index < self.num_pages - 1:
-            self.page_index += 1
-            self.render_page()
+            await self._animate_and_switch(
+                self.page_index, self.page_index + 1, reverse=False
+            )
 
-    def action_prev_page(self) -> None:
-        if self.mode != "normal":
+    async def action_prev_page(self) -> None:
+        if self.mode != "normal" or self._animating:
             return
         if self.page_index > 0:
-            self.page_index -= 1
+            await self._animate_and_switch(
+                self.page_index, self.page_index - 1, reverse=True
+            )
+
+    async def _animate_and_switch(
+        self, old_idx: int, new_idx: int, reverse: bool
+    ) -> None:
+        """Slide from the current page to the target page, gallery-swipe
+        style: stitch both pages side by side into one wide image, then
+        rapidly display shifting crops of that combined image, so it looks
+        like the new page slides in while the old one slides out — no
+        fading, just repositioning, closer to how a phone photo gallery
+        swipes than a crossfade.
+
+        Only the raw page images are animated (no search highlight/invert
+        applied mid-swipe, to keep this simple) — the final render_page()
+        call at the end applies those correctly on the settled page."""
+        self._animating = True
+        try:
+            old_img = self.get_rendered_page(old_idx)
+            new_img = self.get_rendered_page(new_idx)
+
+            if self.invert_colors:
+                old_img = ImageOps.invert(old_img)
+                new_img = ImageOps.invert(new_img)
+
+            if old_img.size != new_img.size:
+                # Unusual (pages normally share the same size) — skip the
+                # animation rather than risk a distorted-looking slide.
+                self.page_index = new_idx
+                self.render_page()
+                return
+
+            w, h = old_img.size
+            canvas = PILImage.new("RGB", (w * 2, h))
+            if not reverse:
+                canvas.paste(old_img, (0, 0))
+                canvas.paste(new_img, (w, 0))
+            else:
+                canvas.paste(new_img, (0, 0))
+                canvas.paste(old_img, (w, 0))
+
+            image_widget = self.query_one("#page-image", AutoImage)
+            frame_count = 8
+            for i in range(1, frame_count + 1):
+                frac = i / frame_count
+                x = int(frac * w) if not reverse else int(w - frac * w)
+                image_widget.image = canvas.crop((x, 0, x + w, h))
+                await asyncio.sleep(0.02)
+
+            self.page_index = new_idx
             self.render_page()
+        finally:
+            self._animating = False
 
     def action_start_goto(self) -> None:
         if self.mode != "normal":
@@ -348,6 +403,35 @@ class PdshlApp(App):
         with self.cache_lock:
             self.image_cache.clear()
         self.render_page()
+
+    def action_save_highlight(self) -> None:
+        """Save the current search highlight as a REAL, permanent
+        annotation — but always into a new copy of the file, never
+        overwriting the original PDF you opened. Multiple saves in one
+        session accumulate into the same '_annotated' copy, since the
+        in-memory document keeps every annotation added so far."""
+        if self.mode != "normal":
+            return
+        if self.highlight_page != self.page_index or not self.highlight_rects:
+            self.show_normal_status("no active highlight to save")
+            return
+
+        with self.doc_lock:
+            page = self.doc[self.page_index]
+            for rect in self.highlight_rects:
+                page.add_highlight_annot(rect)
+
+            base, ext = os.path.splitext(self.pdf_path)
+            annotated_path = f"{base}_annotated{ext}"
+            try:
+                self.doc.save(annotated_path)
+            except Exception as e:
+                self.show_normal_status(f"error saving: {e}")
+                return
+
+        self.show_normal_status(
+            f"highlight saved to {os.path.basename(annotated_path)}"
+        )
 
     def run_search(self, term: str, start_page: int) -> None:
         term_lower = term.lower()
