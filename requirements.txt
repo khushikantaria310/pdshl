@@ -1,0 +1,4 @@
+PyMuPDF>=1.24.0
+textual>=8.0.0
+textual-image>=0.13.0
+watchdog>=4.0.0

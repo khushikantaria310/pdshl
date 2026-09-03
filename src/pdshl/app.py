@@ -139,6 +139,15 @@ class PdshlApp(App):
 
         self.render_page()
 
+    def on_unmount(self) -> None:
+        """Called when the app is closing. Stops the file-watcher thread
+        cleanly — without this, it's a daemon thread that would otherwise
+        keep running (and could fire a reload against an already-closed
+        UI) until the whole process exits."""
+        if self.observer is not None:
+            self.observer.stop()
+            self.observer.join(timeout=1)
+
     def _start_watching(self) -> None:
         watch_dir = os.path.dirname(os.path.abspath(self.pdf_path)) or "."
         filename = os.path.basename(self.pdf_path)

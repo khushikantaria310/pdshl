@@ -1,0 +1,33 @@
+name: CI
+
+# Runs on every push and every pull request targeting main, so problems
+# get caught before they land on the main branch.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pytest pytest-asyncio
+
+      - name: Check syntax (all files compile)
+        run: python -m py_compile src/pdshl/app.py
+
+      - name: Run test suite
+        run: python -m pytest tests/ -v
