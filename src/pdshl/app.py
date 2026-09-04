@@ -12,7 +12,7 @@ import pymupdf as fitz
 from PIL import Image as PILImage, ImageDraw, ImageOps
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.widgets import Static
+from textual.widgets import Static, ListView, ListItem, Label
 from textual_image.widget import AutoImage
 
 
@@ -51,8 +51,9 @@ class ReloadHandler(FileSystemEventHandler):
 
 
 class PdshlApp(App):
-    """Phase 8: page-slide animation + save-highlight-to-new-copy on top
-    of Phases 1-7."""
+    """A terminal PDF viewer with file-manager-style picking, table of
+    contents navigation, search+highlight, hot reload, prerendering, zoom,
+    color inversion, animated transitions, and highlight-saving."""
 
     BINDINGS = [
         Binding("j", "next_page", "Next page"),
@@ -63,6 +64,7 @@ class PdshlApp(App):
         Binding("escape", "clear_highlight", "Back to plain page"),
         Binding("i", "toggle_invert", "Invert colors"),
         Binding("h", "save_highlight", "Save highlight"),
+        Binding("o", "toggle_toc", "Table of contents"),
         Binding("q", "quit", "Quit"),
     ]
 
@@ -72,15 +74,27 @@ class PdshlApp(App):
         height: 1;
         background: $panel;
     }
+    #file-list, #toc-list {
+        display: none;
+    }
+    #file-list.-visible, #toc-list.-visible {
+        display: block;
+    }
+    #page-image.-hidden {
+        display: none;
+    }
     """
 
-    def __init__(self, pdf_path: str):
+    def __init__(self, pdf_path: str = None, start_dir: str = None):
         super().__init__()
         self.pdf_path = pdf_path
+        self.start_dir = start_dir
+        self.picker_files = []  # populated when starting in picker mode
+        self.toc_entries = []  # populated when the TOC panel is opened
         self.doc = None
         self.page_index = 0
         self.num_pages = 0
-        self.mode = "normal"  # "normal", "goto", or "search"
+        self.mode = "normal"  # "normal", "goto", "search", "picker", or "toc"
         self.input_buffer = ""
         self.last_search = ""
         self.highlight_page = None
@@ -124,9 +138,21 @@ class PdshlApp(App):
 
     def compose(self) -> ComposeResult:
         yield AutoImage(id="page-image")
+        yield ListView(id="file-list")
+        yield ListView(id="toc-list")
         yield Static(id="status")
 
     def on_mount(self) -> None:
+        if self.pdf_path is None:
+            self._enter_picker_mode()
+        else:
+            self._open_document_and_start()
+
+    def _open_document_and_start(self) -> None:
+        """The real startup logic: open the PDF, spin up the background
+        renderer and file watcher, and show the first page. Runs either
+        directly on app startup (a file was given on the command line),
+        or after the user picks a file from the picker screen."""
         self.doc = fitz.open(self.pdf_path)
         self.num_pages = self.doc.page_count
 
@@ -137,6 +163,111 @@ class PdshlApp(App):
 
         self._start_watching()
 
+        self.mode = "normal"
+        self.render_page()
+
+    def _enter_picker_mode(self) -> None:
+        """No specific PDF was given — show every .pdf file in start_dir as
+        a selectable list, file-manager style, instead of opening a reader
+        with nothing to show."""
+        self.mode = "picker"
+
+        try:
+            names = sorted(
+                f for f in os.listdir(self.start_dir) if f.lower().endswith(".pdf")
+            )
+        except OSError as e:
+            self.exit(message=f"Couldn't read directory '{self.start_dir}': {e}")
+            return
+
+        self.picker_files = [os.path.join(self.start_dir, name) for name in names]
+
+        file_list = self.query_one("#file-list", ListView)
+        if not names:
+            file_list.append(ListItem(Label("(no PDF files found in this folder)")))
+        else:
+            for name in names:
+                file_list.append(ListItem(Label(name)))
+
+        self.query_one("#page-image", AutoImage).add_class("-hidden")
+        file_list.add_class("-visible")
+        if names:
+            file_list.index = (
+                0  # highlight the first item by default, like a real file picker
+            )
+        file_list.focus()
+
+        status = self.query_one("#status", Static)
+        status.update(
+            f"{self.start_dir} — {len(names)} PDF(s) found   "
+            f"(↑/↓ move, Enter open, q quit)"
+        )
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        """Fires when Enter is pressed on a focused ListView item — used by
+        BOTH the file picker and the table-of-contents list, distinguished
+        by which mode we're currently in."""
+        if self.mode == "picker":
+            if not self.picker_files:
+                return  # the "(no PDF files found)" placeholder has no real file behind it
+            index = event.list_view.index
+            self.pdf_path = self.picker_files[index]
+
+            file_list = self.query_one("#file-list", ListView)
+            file_list.remove_class("-visible")
+            self.query_one("#page-image", AutoImage).remove_class("-hidden")
+
+            self._open_document_and_start()
+
+        elif self.mode == "toc":
+            index = event.list_view.index
+            target_page = self.toc_entries[index][2] - 1  # TOC pages are 1-indexed
+            if 0 <= target_page < self.num_pages:
+                self.page_index = target_page
+            self._exit_toc_mode()
+
+    def action_toggle_toc(self) -> None:
+        if self.mode == "normal":
+            self._enter_toc_mode()
+        elif self.mode == "toc":
+            self._exit_toc_mode()
+
+    def _enter_toc_mode(self) -> None:
+        """Show the PDF's built-in outline/bookmarks (if it has one) as a
+        full-screen selectable list — same 'hide the image, show a list'
+        pattern as the file picker, since showing a list widget alongside
+        the live kitty image caused redraw glitches in earlier testing."""
+        with self.doc_lock:
+            toc = self.doc.get_toc()
+
+        if not toc:
+            self.show_normal_status("this PDF has no table of contents")
+            return
+
+        self.toc_entries = toc
+        self.mode = "toc"
+
+        toc_list = self.query_one("#toc-list", ListView)
+        toc_list.clear()
+        for level, title, page_num in toc:
+            indent = "  " * (level - 1)
+            toc_list.append(ListItem(Label(f"{indent}{title}  (p.{page_num})")))
+
+        self.query_one("#page-image", AutoImage).add_class("-hidden")
+        toc_list.add_class("-visible")
+        toc_list.index = 0  # highlight the first entry by default
+        toc_list.focus()
+
+        status = self.query_one("#status", Static)
+        status.update(
+            f"Table of contents ({len(toc)} entries) — ↑/↓ move, Enter jump, Escape/o close"
+        )
+
+    def _exit_toc_mode(self) -> None:
+        toc_list = self.query_one("#toc-list", ListView)
+        toc_list.remove_class("-visible")
+        self.query_one("#page-image", AutoImage).remove_class("-hidden")
+        self.mode = "normal"
         self.render_page()
 
     def on_unmount(self) -> None:
@@ -272,7 +403,7 @@ class PdshlApp(App):
         base = (
             f"{self.pdf_path} — page {self.page_index + 1}/{self.num_pages}   "
             f"zoom {self.zoom:.2f}x{invert_flag}   "
-            f"(j/k page, g goto, / search, n next-match, +/- zoom, i invert, h save-highlight, q quit)"
+            f"(j/k page, g goto, / search, n next-match, +/- zoom, i invert, h save-highlight, o toc, q quit)"
         )
         status.update(f"{message}   {base}" if message else base)
 
@@ -367,6 +498,9 @@ class PdshlApp(App):
         self.run_search(self.last_search, start_page=self.page_index + 1)
 
     def action_clear_highlight(self) -> None:
+        if self.mode == "toc":
+            self._exit_toc_mode()
+            return
         if self.mode != "normal":
             return
         self.highlight_page = None
@@ -530,11 +664,17 @@ class PdshlApp(App):
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("Usage: pdshl path/to/file.pdf")
+    if len(sys.argv) > 2:
+        print("Usage: pdshl [path/to/file.pdf | path/to/folder]")
         sys.exit(1)
 
-    app = PdshlApp(sys.argv[1])
+    target = sys.argv[1] if len(sys.argv) == 2 else os.getcwd()
+
+    if os.path.isdir(target):
+        app = PdshlApp(start_dir=target)
+    else:
+        app = PdshlApp(pdf_path=target)
+
     app.run()
 
 
