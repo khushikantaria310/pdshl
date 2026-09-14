@@ -6,6 +6,13 @@ A terminal-native PDF reader for kitty-protocol terminals. Renders real
 page images directly inside your terminal pane, fully keyboard-driven —
 no separate app, no floating window.
 
+Why does this exist?
+
+Honestly? Mostly for fun, and to actually learn something real. Your file
+manager already opens PDFs just fine — this is `icat` that got a little
+ambitious. Building it taught me a lot about concurrency and terminal
+protocols along the way.
+
  Features
 
 * Renders real PDF pages as images directly in the terminal
