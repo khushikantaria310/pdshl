@@ -28,6 +28,14 @@ protocols along the way.
 
  Installation
 
+#### Option 1: Standalone Binary (No Python required)
+Download the self-contained executable and run it directly:
+```bash
+chmod +x pdshl
+./pdshl path/to/file.pdf
+```
+
+#### Option 2: Install via pipx
 1. Clone the repo:
 
 ```fish
