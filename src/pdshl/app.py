@@ -498,169 +498,156 @@ class PdshlApp(App):
         self.run_search(self.last_search, start_page=self.page_index + 1)
 
     def action_clear_highlight(self) -> None:
-        if self.mode == "toc":
-            self._exit_toc_mode()
-            return
-        if self.mode != "normal":
-            return
-        self.highlight_page = None
-        self.highlight_rects = []
-        self.render_page()
+        if self.mode == "normal":
+            if self.highlight_page is not None or self.highlight_rects:
+                self.highlight_page = None
+                self.highlight_rects = []
+                self.render_page()
+                self.show_normal_status("highlight cleared")
+
+    def action_toggle_invert(self) -> None:
+        if self.mode == "normal":
+            self.invert_colors = not self.invert_colors
+            self.render_page()
 
     def action_zoom_in(self) -> None:
         if self.mode != "normal":
             return
         self.zoom = min(self.zoom + 0.25, 4.0)
-        self.show_normal_status()  # instant feedback: status bar's zoom number updates right away
-        self._schedule_zoom_rerender()
+        self._schedule_zoom_refresh()
 
     def action_zoom_out(self) -> None:
         if self.mode != "normal":
             return
         self.zoom = max(self.zoom - 0.25, 0.5)
-        self.show_normal_status()
-        self._schedule_zoom_rerender()
+        self._schedule_zoom_refresh()
 
-    def action_toggle_invert(self) -> None:
-        if self.mode != "normal":
-            return
-        self.invert_colors = not self.invert_colors
-        self.render_page()  # invert is applied at display time, not cached, so no cache clear needed
-
-    def _schedule_zoom_rerender(self) -> None:
-        """Debounces zoom key presses: mashing +/- several times quickly
-        used to trigger one full image re-render (and one kitty-protocol
-        transmission) per keystroke, which could collide and flicker —
-        the same underlying issue as the hot-reload flicker bug. This
-        waits until presses stop for a moment, then does exactly one
-        clean re-render at the final zoom level."""
+    def _schedule_zoom_refresh(self) -> None:
+        """Debounce rapid zoom keypresses so we don't hammer PyMuPDF with
+        expensive high-res pixmap generation on every single keystroke."""
         if self._zoom_timer is not None:
-            self._zoom_timer.stop()
-        self._zoom_timer = self.set_timer(0.15, self._do_zoom_rerender)
+            self._zoom_timer.cancel()
+        self._zoom_timer = threading.Timer(0.25, self._apply_zoom_refresh)
+        self._zoom_timer.daemon = True
+        self._zoom_timer.start()
+        self.show_normal_status(f"zoom {self.zoom:.2f}x")
 
-    def _do_zoom_rerender(self) -> None:
-        """Every cached page image was rendered at an OLD zoom level, so
-        it's now the wrong size/resolution — clear everything and let
-        pages re-render fresh (current page immediately, neighbors via the
-        background worker as usual)."""
+    def _apply_zoom_refresh(self) -> None:
         with self.cache_lock:
-            self.image_cache.clear()
-        self.render_page()
+            self.image_cache.clear()  # zoom level changed, cached images are wrong size
+        self.call_from_thread(self.render_page)
 
     def action_save_highlight(self) -> None:
-        """Save the current search highlight as a REAL, permanent
-        annotation — but always into a new copy of the file, never
-        overwriting the original PDF you opened. Multiple saves in one
-        session accumulate into the same '_annotated' copy, since the
-        in-memory document keeps every annotation added so far."""
         if self.mode != "normal":
             return
-        if self.highlight_page != self.page_index or not self.highlight_rects:
+        if self.highlight_page is None or not self.highlight_rects:
             self.show_normal_status("no active highlight to save")
             return
 
+        base, ext = os.path.splitext(self.pdf_path)
+        annotated_path = f"{base}_annotated{ext}"
+
         with self.doc_lock:
-            page = self.doc[self.page_index]
+            # Open a separate handle to save annotated copy without touching original
+            save_doc = fitz.open(self.pdf_path)
+            page = save_doc[self.highlight_page]
             for rect in self.highlight_rects:
-                page.add_highlight_annot(rect)
+                annot = page.add_highlight_annot(rect)
+                annot.update()
+            save_doc.save(annotated_path)
+            save_doc.close()
 
-            base, ext = os.path.splitext(self.pdf_path)
-            annotated_path = f"{base}_annotated{ext}"
-            try:
-                self.doc.save(annotated_path)
-            except Exception as e:
-                self.show_normal_status(f"error saving: {e}")
-                return
-
-        self.show_normal_status(
-            f"highlight saved to {os.path.basename(annotated_path)}"
-        )
+        self.show_normal_status(f"saved highlight to {os.path.basename(annotated_path)}")
 
     def run_search(self, term: str, start_page: int) -> None:
-        term_lower = term.lower()
-        for offset in range(self.num_pages):
-            idx = (start_page + offset) % self.num_pages
-            with self.doc_lock:
-                page_text = self.doc[idx].get_text()
-            if term_lower in page_text.lower():
-                self.page_index = idx
-                with self.doc_lock:
-                    self.highlight_rects = self.doc[idx].search_for(term)
-                self.highlight_page = idx
-                self.render_page()
-                self.show_normal_status(f"found '{term}'")
-                return
-        self.highlight_page = None
-        self.highlight_rects = []
-        self.render_page()
-        self.show_normal_status(f"no match for '{term}'")
+        self.last_search = term
+        found_page = None
+        found_rects = []
+
+        with self.doc_lock:
+            # Search from start_page to end, then wrap around from 0 to start_page - 1
+            search_order = list(range(start_page, self.num_pages)) + list(
+                range(0, start_page)
+            )
+            for idx in search_order:
+                page = self.doc[idx]
+                rects = page.search_for(term)
+                if rects:
+                    found_page = idx
+                    found_rects = rects
+                    break
+
+        if found_page is not None:
+            self.page_index = found_page
+            self.highlight_page = found_page
+            self.highlight_rects = found_rects
+            self.render_page()
+            self.show_normal_status(f"found '{term}' on page {found_page + 1}")
+        else:
+            self.show_normal_status(f"'{term}' not found")
 
     def on_key(self, event) -> None:
-        # Zoom is handled here by checking the actual typed CHARACTER,
-        # rather than via BINDINGS with a guessed key name. Different
-        # terminals and keyboard protocols (kitty's enhanced protocol
-        # included) report punctuation keys like '+'/'-' under
-        # inconsistent internal names ("plus", "equal", "kp_add", etc.),
-        # so matching the literal character the user typed is far more
-        # reliable than guessing every possible name.
-        if self.mode == "normal":
-            char = getattr(event, "character", None)
-            if char in ("+", "="):
-                self.action_zoom_in()
-                event.stop()
-                return
-            if char == "-":
-                self.action_zoom_out()
-                event.stop()
-                return
+        """Global key handler for character-based zoom keys (+ and -), which
+        are reported inconsistently across terminals and key names, as well
+        as text input handling for goto and search modes."""
+        char = event.character
+        key = event.key
 
-        if self.mode not in ("goto", "search"):
+        if self.mode == "normal":
+            if char == "+":
+                self.action_zoom_in()
+                event.prevent_default()
+            elif char == "-":
+                self.action_zoom_out()
+                event.prevent_default()
             return
 
-        key = event.key
-        event.stop()
+        # --- Input modes (goto and search) ---
+        if self.mode in ("goto", "search"):
+            if key == "enter":
+                query = self.input_buffer
+                self.input_buffer = ""
+                if self.mode == "goto":
+                    self.mode = "normal"
+                    try:
+                        target = int(query) - 1
+                        if 0 <= target < self.num_pages:
+                            self.page_index = target
+                            self.render_page()
+                        else:
+                            self.show_normal_status("page out of range")
+                    except ValueError:
+                        self.show_normal_status("invalid page number")
+                elif self.mode == "search":
+                    self.mode = "normal"
+                    if query:
+                        self.run_search(query, start_page=self.page_index)
+                    else:
+                        self.render_page()
 
-        if key == "enter":
-            value = self.input_buffer
-            mode = self.mode
-            self.mode = "normal"
-
-            if mode == "goto":
-                if value.isdigit():
-                    target = int(value) - 1
-                    if 0 <= target < self.num_pages:
-                        self.page_index = target
+            elif key == "escape":
+                self.mode = "normal"
+                self.input_buffer = ""
                 self.render_page()
 
-            elif mode == "search":
-                if value:
-                    self.last_search = value
-                    self.run_search(value, start_page=self.page_index)
-                else:
-                    self.render_page()
+            elif key == "backspace":
+                self.input_buffer = self.input_buffer[:-1]
+                label = "Go to page" if self.mode == "goto" else "Search"
+                self.show_input_status(label)
 
-        elif key == "escape":
-            self.mode = "normal"
-            self.render_page()
+            elif key == "space":
+                if self.mode == "goto":
+                    return
+                self.input_buffer += " "
+                label = "Go to page" if self.mode == "goto" else "Search"
+                self.show_input_status(label)
 
-        elif key == "backspace":
-            self.input_buffer = self.input_buffer[:-1]
-            label = "Go to page" if self.mode == "goto" else "Search"
-            self.show_input_status(label)
-
-        elif key == "space":
-            if self.mode == "goto":
-                return
-            self.input_buffer += " "
-            label = "Go to page" if self.mode == "goto" else "Search"
-            self.show_input_status(label)
-
-        elif len(key) == 1:
-            if self.mode == "goto" and not key.isdigit():
-                return
-            self.input_buffer += key
-            label = "Go to page" if self.mode == "goto" else "Search"
-            self.show_input_status(label)
+            elif len(key) == 1:
+                if self.mode == "goto" and not key.isdigit():
+                    return
+                self.input_buffer += key
+                label = "Go to page" if self.mode == "goto" else "Search"
+                self.show_input_status(label)
 
 
 def main():
