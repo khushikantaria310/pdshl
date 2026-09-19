@@ -69,6 +69,9 @@ class PdshlApp(App):
     ]
 
     CSS = """
+    Screen {
+        align: center middle;
+    }
     #status {
         dock: bottom;
         height: 1;
@@ -82,6 +85,11 @@ class PdshlApp(App):
     }
     #page-image.-hidden {
         display: none;
+    }
+    #page-image {
+        width: auto;
+        height: auto;
+        content-align: center middle;
     }
     """
 
