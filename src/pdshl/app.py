@@ -14,6 +14,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.widgets import Static, ListView, ListItem, Label
 from textual_image.widget import AutoImage
+from textual_image._terminal import get_cell_size
 
 
 class ReloadHandler(FileSystemEventHandler):
@@ -85,11 +86,6 @@ class PdshlApp(App):
     }
     #page-image.-hidden {
         display: none;
-    }
-    #page-image {
-        width: auto;
-        height: auto;
-        content-align: center middle;
     }
     """
 
@@ -401,9 +397,30 @@ class PdshlApp(App):
 
         image_widget = self.query_one("#page-image", AutoImage)
         image_widget.image = img
+        self._resize_image_widget(image_widget, img.width, img.height)
 
         self.show_normal_status()
         self.queue_prerender_neighbors()
+
+    def _resize_image_widget(
+        self, image_widget: AutoImage, pixel_width: int, pixel_height: int
+    ) -> None:
+        """Explicitly size the image widget in terminal cells so the on-
+        screen size actually tracks `self.zoom` (a higher zoom renders a
+        higher-resolution pixmap, which should genuinely display bigger —
+        not just look crisper at a fixed, container-filling size).
+
+        Leaving width/height unset (or "auto") lets the underlying
+        textual-image widget silently ignore the rendered pixmap's actual
+        size once the Screen has an `align` rule (needed for centering),
+        so we compute the cell size ourselves from the true pixel
+        dimensions and the terminal's real cell size, then clamp it to
+        the available screen so an aggressive zoom can't overflow."""
+        cell = get_cell_size()
+        wanted_width = max(1, round(pixel_width / cell.width))
+        wanted_height = max(1, round(pixel_height / cell.height))
+        image_widget.styles.width = min(wanted_width, self.size.width)
+        image_widget.styles.height = min(wanted_height, self.size.height)
 
     def show_normal_status(self, message: str = "") -> None:
         status = self.query_one("#status", Static)
@@ -602,10 +619,16 @@ class PdshlApp(App):
         key = event.key
 
         if self.mode == "normal":
-            if char == "+":
+            if char in ("+", "=") or key in (
+                "plus",
+                "shift+plus",
+                "equals_sign",
+                "shift+equals_sign",
+                "kp_add",
+            ):
                 self.action_zoom_in()
                 event.prevent_default()
-            elif char == "-":
+            elif char == "-" or key in ("minus", "shift+minus", "kp_subtract"):
                 self.action_zoom_out()
                 event.prevent_default()
             return
