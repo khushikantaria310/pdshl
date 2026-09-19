@@ -104,6 +104,15 @@ class PdshlApp(App):
         self.highlight_page = None
         self.highlight_rects = []
 
+        # Cache of fitz.TextPage objects built by running Tesseract OCR on
+        # a page's rendered image — only populated for pages that have no
+        # real embedded text (e.g. scanned/photographed pages), and only
+        # the first time each such page is actually searched, since OCR is
+        # far slower than PyMuPDF's native text lookup and we don't want
+        # to pay that cost for pages nobody ever searches.
+        self.ocr_textpage_cache = {}
+        self.ocr_unavailable = False  # set True if tesseract isn't installed
+
         # --- Phase 7 polish state ---
         self.zoom = 1.5
         self.invert_colors = False
@@ -522,6 +531,95 @@ class PdshlApp(App):
             return
         self.run_search(self.last_search, start_page=self.page_index + 1)
 
+    def run_search(self, term: str, start_page: int) -> None:
+        """Kicks off the search on a background thread so a page that
+        needs OCR (see _run_search_blocking) doesn't freeze the UI for
+        the few seconds Tesseract takes to run."""
+        self.show_normal_status(f"searching for '{term}'...")
+        threading.Thread(
+            target=self._run_search_blocking,
+            args=(term, start_page),
+            daemon=True,
+        ).start()
+
+    def _run_search_blocking(self, term: str, start_page: int) -> None:
+        self.last_search = term
+        found_page = None
+        found_rects = []
+
+        search_order = list(range(start_page, self.num_pages)) + list(
+            range(0, start_page)
+        )
+        for idx in search_order:
+            with self.doc_lock:
+                if idx in self.ocr_textpage_cache:
+                    # Already OCR'd this page in an earlier search — reuse
+                    # both the cached Page object and its TextPage. PyMuPDF
+                    # only keeps a WEAK reference from TextPage back to its
+                    # parent Page, and two separate self.doc[idx] fetches
+                    # for the same index are never considered equal, so we
+                    # must keep reusing this exact Page object rather than
+                    # re-fetching — otherwise search_for() raises once the
+                    # original Page object is garbage collected.
+                    page, textpage = self.ocr_textpage_cache[idx]
+                    rects = page.search_for(term, textpage=textpage)
+                else:
+                    page = self.doc[idx]
+                    rects = page.search_for(term)
+                    has_native_text = bool(page.get_text().strip())
+
+                    if not rects and not has_native_text and not self.ocr_unavailable:
+                        # No embedded text at all — likely a scanned image
+                        # rather than real text, so normal search can never
+                        # find anything here. Fall back to OCR.
+                        self.call_from_thread(
+                            self.show_normal_status,
+                            f"OCR-scanning page {idx + 1}...",
+                        )
+                        try:
+                            # 200 DPI (PyMuPDF's default is a blurry 72)
+                            # gives Tesseract enough pixel detail per
+                            # character to meaningfully improve accuracy on
+                            # photographed pages, at a still-reasonable
+                            # OCR time cost per page.
+                            textpage = page.get_textpage_ocr(
+                                flags=0, full=True, dpi=200
+                            )
+                        except (RuntimeError, OSError):
+                            # Most likely: the `tesseract` binary isn't on $PATH.
+                            self.ocr_unavailable = True
+                            self.call_from_thread(
+                                self.show_normal_status,
+                                "OCR unavailable — install tesseract to "
+                                "search scanned pages",
+                            )
+                        else:
+                            # Keep `page` alive in the cache alongside its
+                            # textpage — see the comment above.
+                            self.ocr_textpage_cache[idx] = (page, textpage)
+                            rects = page.search_for(term, textpage=textpage)
+
+            if rects:
+                found_page = idx
+                found_rects = rects
+                break
+
+        self.call_from_thread(
+            self._finish_search, term, found_page, found_rects
+        )
+
+    def _finish_search(self, term: str, found_page, found_rects) -> None:
+        """Runs back on the main thread once _run_search_blocking is done,
+        so it can safely touch app/widget state."""
+        if found_page is not None:
+            self.page_index = found_page
+            self.highlight_page = found_page
+            self.highlight_rects = found_rects
+            self.render_page()
+            self.show_normal_status(f"found '{term}' on page {found_page + 1}")
+        else:
+            self.show_normal_status(f"'{term}' not found")
+
     def action_clear_highlight(self) -> None:
         if self.mode == "normal":
             if self.highlight_page is not None or self.highlight_rects:
@@ -583,33 +681,6 @@ class PdshlApp(App):
             save_doc.close()
 
         self.show_normal_status(f"saved highlight to {os.path.basename(annotated_path)}")
-
-    def run_search(self, term: str, start_page: int) -> None:
-        self.last_search = term
-        found_page = None
-        found_rects = []
-
-        with self.doc_lock:
-            # Search from start_page to end, then wrap around from 0 to start_page - 1
-            search_order = list(range(start_page, self.num_pages)) + list(
-                range(0, start_page)
-            )
-            for idx in search_order:
-                page = self.doc[idx]
-                rects = page.search_for(term)
-                if rects:
-                    found_page = idx
-                    found_rects = rects
-                    break
-
-        if found_page is not None:
-            self.page_index = found_page
-            self.highlight_page = found_page
-            self.highlight_rects = found_rects
-            self.render_page()
-            self.show_normal_status(f"found '{term}' on page {found_page + 1}")
-        else:
-            self.show_normal_status(f"'{term}' not found")
 
     def on_key(self, event) -> None:
         """Global key handler for character-based zoom keys (+ and -), which
