@@ -1,5 +1,7 @@
 import os
 import sys
+import shutil
+import subprocess
 import threading
 import queue
 import time
@@ -65,6 +67,7 @@ class PdshlApp(App):
         Binding("escape", "clear_highlight", "Back to plain page"),
         Binding("i", "toggle_invert", "Invert colors"),
         Binding("h", "save_highlight", "Save highlight"),
+        Binding("y", "copy_text", "Copy page/match text"),
         Binding("o", "toggle_toc", "Table of contents"),
         Binding("q", "quit", "Quit"),
     ]
@@ -681,6 +684,60 @@ class PdshlApp(App):
             save_doc.close()
 
         self.show_normal_status(f"saved highlight to {os.path.basename(annotated_path)}")
+
+    def action_copy_text(self) -> None:
+        """Copies text to the system clipboard: the current search match's
+        text if one is active on this page, otherwise the whole page's
+        text (reusing an already-OCR'd text layer for a scanned page, so
+        this also works on pages you've previously searched)."""
+        if self.mode != "normal" or self.doc is None:
+            return
+
+        with self.doc_lock:
+            page = self.doc[self.page_index]
+
+            if self.highlight_page == self.page_index and self.highlight_rects:
+                parts = [page.get_textbox(rect) for rect in self.highlight_rects]
+                text = " ".join(part.strip() for part in parts if part.strip())
+                label = "highlighted match"
+            else:
+                cached = self.ocr_textpage_cache.get(self.page_index)
+                if cached is not None:
+                    _, textpage = cached
+                    text = page.get_text(textpage=textpage)
+                else:
+                    text = page.get_text()
+                label = f"page {self.page_index + 1} text"
+
+        text = text.strip()
+        if not text:
+            self.show_normal_status("nothing to copy")
+            return
+
+        if self._copy_to_clipboard(text):
+            self.show_normal_status(f"copied {label} to clipboard")
+        else:
+            self.show_normal_status(
+                "clipboard copy failed — install wl-clipboard (or xclip)"
+            )
+
+    @staticmethod
+    def _copy_to_clipboard(text: str) -> bool:
+        """Tries wl-copy first (the right tool on Wayland/Hyprland setups),
+        falling back to xclip for X11 systems. Returns False rather than
+        raising if neither is installed, so a missing clipboard tool is
+        just a status message, not a crash."""
+        for command in (["wl-copy"], ["xclip", "-selection", "clipboard"]):
+            if shutil.which(command[0]) is None:
+                continue
+            try:
+                subprocess.run(
+                    command, input=text.encode("utf-8"), check=True, timeout=5
+                )
+                return True
+            except (subprocess.SubprocessError, OSError):
+                continue
+        return False
 
     def on_key(self, event) -> None:
         """Global key handler for character-based zoom keys (+ and -), which
