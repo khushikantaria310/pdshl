@@ -417,22 +417,20 @@ class PdshlApp(App):
     def _resize_image_widget(
         self, image_widget: AutoImage, pixel_width: int, pixel_height: int
     ) -> None:
-        """Explicitly size the image widget in terminal cells so the on-
-        screen size actually tracks `self.zoom` (a higher zoom renders a
-        higher-resolution pixmap, which should genuinely display bigger —
-        not just look crisper at a fixed, container-filling size).
-
-        Leaving width/height unset (or "auto") lets the underlying
-        textual-image widget silently ignore the rendered pixmap's actual
-        size once the Screen has an `align` rule (needed for centering),
-        so we compute the cell size ourselves from the true pixel
-        dimensions and the terminal's real cell size, then clamp it to
-        the available screen so an aggressive zoom can't overflow."""
+        """Fit the page into the available terminal cells without changing
+        its aspect ratio, then let Screen's alignment center the widget."""
         cell = get_cell_size()
-        wanted_width = max(1, round(pixel_width / cell.width))
-        wanted_height = max(1, round(pixel_height / cell.height))
-        image_widget.styles.width = min(wanted_width, self.size.width)
-        image_widget.styles.height = min(wanted_height, self.size.height)
+        wanted_width = max(1, pixel_width / cell.width)
+        wanted_height = max(1, pixel_height / cell.height)
+        available_width = max(1, self.size.width)
+        available_height = max(1, self.size.height - 1)  # leave room for status
+        scale = min(
+            1.0,
+            available_width / wanted_width,
+            available_height / wanted_height,
+        )
+        image_widget.styles.width = max(1, round(wanted_width * scale))
+        image_widget.styles.height = max(1, round(wanted_height * scale))
 
     def show_normal_status(self, message: str = "") -> None:
         status = self.query_one("#status", Static)
