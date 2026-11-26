@@ -14,6 +14,7 @@ import pymupdf as fitz
 from PIL import Image as PILImage, ImageDraw, ImageOps
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.containers import ScrollableContainer
 from textual.widgets import Static, ListView, ListItem, Label
 from textual_image.widget import AutoImage
 from textual_image._terminal import get_cell_size
@@ -68,6 +69,9 @@ class PdshlApp(App):
         Binding("i", "toggle_invert", "Invert colors"),
         Binding("h", "save_highlight", "Save highlight"),
         Binding("y", "copy_text", "Copy page/match text"),
+        Binding("f", "cycle_view_mode", "Fit mode"),
+        Binding("ctrl+u", "scroll_page_up", "Scroll up", show=False),
+        Binding("ctrl+d", "scroll_page_down", "Scroll down", show=False),
         Binding("o", "toggle_toc", "Table of contents"),
         Binding("q", "quit", "Quit"),
     ]
@@ -75,6 +79,11 @@ class PdshlApp(App):
     CSS = """
     Screen {
         align: center middle;
+    }
+    #page-scroll {
+        width: 100%;
+        height: 1fr;
+        align: center top;
     }
     #status {
         dock: bottom;
@@ -87,7 +96,7 @@ class PdshlApp(App):
     #file-list.-visible, #toc-list.-visible {
         display: block;
     }
-    #page-image.-hidden {
+    #page-scroll.-hidden {
         display: none;
     }
     """
@@ -106,6 +115,8 @@ class PdshlApp(App):
         self.last_search = ""
         self.highlight_page = None
         self.highlight_rects = []
+        self.view_mode = "fit-page"
+        self._last_displayed_page = None
 
         # Cache of fitz.TextPage objects built by running Tesseract OCR on
         # a page's rendered image — only populated for pages that have no
@@ -153,7 +164,10 @@ class PdshlApp(App):
         self.RELOAD_COOLDOWN = 1.0
 
     def compose(self) -> ComposeResult:
-        yield AutoImage(id="page-image")
+        yield ScrollableContainer(
+            AutoImage(id="page-image"),
+            id="page-scroll",
+        )
         yield ListView(id="file-list")
         yield ListView(id="toc-list")
         yield Static(id="status")
@@ -205,7 +219,7 @@ class PdshlApp(App):
             for name in names:
                 file_list.append(ListItem(Label(name)))
 
-        self.query_one("#page-image", AutoImage).add_class("-hidden")
+        self.query_one("#page-scroll", ScrollableContainer).add_class("-hidden")
         file_list.add_class("-visible")
         if names:
             file_list.index = (
@@ -231,7 +245,7 @@ class PdshlApp(App):
 
             file_list = self.query_one("#file-list", ListView)
             file_list.remove_class("-visible")
-            self.query_one("#page-image", AutoImage).remove_class("-hidden")
+            self.query_one("#page-scroll", ScrollableContainer).remove_class("-hidden")
 
             self._open_document_and_start()
 
@@ -269,7 +283,7 @@ class PdshlApp(App):
             indent = "  " * (level - 1)
             toc_list.append(ListItem(Label(f"{indent}{title}  (p.{page_num})")))
 
-        self.query_one("#page-image", AutoImage).add_class("-hidden")
+        self.query_one("#page-scroll", ScrollableContainer).add_class("-hidden")
         toc_list.add_class("-visible")
         toc_list.index = 0  # highlight the first entry by default
         toc_list.focus()
@@ -282,7 +296,7 @@ class PdshlApp(App):
     def _exit_toc_mode(self) -> None:
         toc_list = self.query_one("#toc-list", ListView)
         toc_list.remove_class("-visible")
-        self.query_one("#page-image", AutoImage).remove_class("-hidden")
+        self.query_one("#page-scroll", ScrollableContainer).remove_class("-hidden")
         self.mode = "normal"
         self.render_page()
 
@@ -410,6 +424,11 @@ class PdshlApp(App):
         image_widget = self.query_one("#page-image", AutoImage)
         image_widget.image = img
         self._resize_image_widget(image_widget, img.width, img.height)
+        page_scroll = self.query_one("#page-scroll", ScrollableContainer)
+        if self._last_displayed_page != self.page_index:
+            page_scroll.scroll_to(x=0, y=0, animate=False)
+            self._last_displayed_page = self.page_index
+        page_scroll.focus()
 
         self.show_normal_status()
         self.queue_prerender_neighbors()
@@ -417,18 +436,22 @@ class PdshlApp(App):
     def _resize_image_widget(
         self, image_widget: AutoImage, pixel_width: int, pixel_height: int
     ) -> None:
-        """Fit the page into the available terminal cells without changing
-        its aspect ratio, then let Screen's alignment center the widget."""
+        """Size the image for the active view mode without distorting it."""
         cell = get_cell_size()
         wanted_width = max(1, pixel_width / cell.width)
         wanted_height = max(1, pixel_height / cell.height)
         available_width = max(1, self.size.width)
         available_height = max(1, self.size.height - 1)  # leave room for status
-        scale = min(
-            1.0,
-            available_width / wanted_width,
-            available_height / wanted_height,
-        )
+        if self.view_mode == "fit-page":
+            scale = min(
+                available_width / wanted_width,
+                available_height / wanted_height,
+            )
+            scale *= self.zoom / 1.5
+        elif self.view_mode == "fit-width":
+            scale = (available_width / wanted_width) * (self.zoom / 1.5)
+        else:  # actual size
+            scale = 1.0
         image_widget.styles.width = max(1, round(wanted_width * scale))
         image_widget.styles.height = max(1, round(wanted_height * scale))
 
@@ -437,8 +460,8 @@ class PdshlApp(App):
         invert_flag = " [inverted]" if self.invert_colors else ""
         base = (
             f"{self.pdf_path} — page {self.page_index + 1}/{self.num_pages}   "
-            f"zoom {self.zoom:.2f}x{invert_flag}   "
-            f"(j/k page, g goto, / search, n next-match, +/- zoom, i invert, h save-highlight, o toc, q quit)"
+            f"{self.view_mode} · zoom {self.zoom:.2f}x{invert_flag}   "
+            f"(j/k page, Ctrl+u/d scroll, f view, +/- zoom, g goto, / search, n match, i invert, h save, y copy, o toc, q quit)"
         )
         status.update(f"{message}   {base}" if message else base)
 
@@ -633,6 +656,33 @@ class PdshlApp(App):
         if self.mode == "normal":
             self.invert_colors = not self.invert_colors
             self.render_page()
+
+    def action_cycle_view_mode(self) -> None:
+        if self.mode != "normal":
+            return
+        modes = ("fit-page", "fit-width", "actual-size")
+        self.view_mode = modes[(modes.index(self.view_mode) + 1) % len(modes)]
+        page_scroll = self.query_one("#page-scroll", ScrollableContainer)
+        page_scroll.scroll_to(x=0, y=0, animate=False)
+        self.render_page()
+
+    def action_scroll_page_up(self) -> None:
+        if self.mode != "normal":
+            return
+        page_scroll = self.query_one("#page-scroll", ScrollableContainer)
+        page_scroll.scroll_to(
+            y=max(0, page_scroll.scroll_y - max(1, page_scroll.size.height - 2)),
+            animate=False,
+        )
+
+    def action_scroll_page_down(self) -> None:
+        if self.mode != "normal":
+            return
+        page_scroll = self.query_one("#page-scroll", ScrollableContainer)
+        page_scroll.scroll_to(
+            y=page_scroll.scroll_y + max(1, page_scroll.size.height - 2),
+            animate=False,
+        )
 
     def action_zoom_in(self) -> None:
         if self.mode != "normal":

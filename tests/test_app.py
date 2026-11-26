@@ -255,6 +255,26 @@ async def test_cached_render_is_faster_than_uncached(sample_pdf):
 
 
 @pytest.mark.asyncio
+async def test_fit_modes_cycle_and_allow_scrolling(sample_pdf):
+    app = PdshlApp(sample_pdf)
+    async with app.run_test() as pilot:
+        assert app.view_mode == "fit-page"
+
+        await pilot.press("f")
+        assert app.view_mode == "fit-width"
+
+        await pilot.press("ctrl+d")
+        await pilot.pause()
+        page_scroll = app.query_one("#page-scroll")
+        assert page_scroll.scroll_y > 0
+
+        await pilot.press("f")
+        assert app.view_mode == "actual-size"
+        await pilot.press("f")
+        assert app.view_mode == "fit-page"
+
+
+@pytest.mark.asyncio
 async def test_zoom_in_increases_image_size(sample_pdf):
     app = PdshlApp(sample_pdf)
     async with app.run_test():

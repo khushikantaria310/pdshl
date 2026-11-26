@@ -20,6 +20,7 @@ protocols along the way.
 * Background prerendering so page turns feel close to instant
 * Hot reload — detects and reloads automatically if the PDF changes on disk
 * Zoom and color inversion for dark-mode reading
+* Fit-page, fit-width, and actual-size views with scrollable pages
 * Animated gallery-swipe page transitions
 * Saves highlights into a new, separate copy of the file — never touches the original
 * File picker — browse and select a PDF from a folder, file-manager style
@@ -73,6 +74,8 @@ pdshl                      # browse PDFs in the current folder
 | `n` | Jump to the next search match |
 | `Escape` | Clear highlight / cancel input / close a panel |
 | `+` / `-` | Zoom in / out |
+| `f` | Cycle fit-page, fit-width, and actual-size views |
+| `Ctrl+u` / `Ctrl+d` | Scroll up / down within a page |
 | `i` | Invert colors |
 | `h` | Save the current highlight to a new, annotated copy of the file |
 | `o` | Toggle table of contents (if the PDF has one) |
